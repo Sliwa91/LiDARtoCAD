@@ -1,25 +1,6 @@
-workflows:
-  ios-lidartocad:
-    name: LiDARtoCAD iOS Build
-    max_build_duration: 60
-    instance_type: mac_mini_m2
-    environment:
-      vars:
-        XCODE_PROJECT: "LiDARtoCAD.xcodeproj"
-        XCODE_SCHEME: "LiDARtoCAD"
-        BUNDLE_ID: "com.example.lidartocad"
-      xcode: latest
-    scripts:
-      - name: Install XcodeGen
+- name: Build unsigned IPA (for sideloading / testing)
         script: |
-          if ! command -v xcodegen >/dev/null 2>&1; then
-            brew install xcodegen
-          fi
-      - name: Generate Xcode project from project.yml
-        script: |
-          xcodegen generate --spec project.yml
-      - name: Build unsigned IPA (for sideloading / testing)
-        script: |
+          set -e
           xcodebuild clean archive \
             -project "$XCODE_PROJECT" \
             -scheme "$XCODE_SCHEME" \
@@ -30,11 +11,17 @@ workflows:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY=""
 
+          APP_PATH="$CM_BUILD_DIR/LiDARtoCAD.xcarchive/Products/Applications/LiDARtoCAD.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "ERROR: $APP_PATH not found. Contents of Applications:"
+            ls -la "$CM_BUILD_DIR/LiDARtoCAD.xcarchive/Products/Applications" || true
+            exit 1
+          fi
+
+          rm -rf "$CM_BUILD_DIR/Payload" "$CM_BUILD_DIR/LiDARtoCAD.ipa"
           mkdir -p "$CM_BUILD_DIR/Payload"
-          cp -r "$CM_BUILD_DIR/LiDARtoCAD.xcarchive/Products/Applications/LiDARtoCAD.app" "$CM_BUILD_DIR/Payload/"
+          cp -R "$APP_PATH" "$CM_BUILD_DIR/Payload/"
           cd "$CM_BUILD_DIR"
-          zip -r "LiDARtoCAD.ipa" Payload
-    artifacts:
-      - LiDARtoCAD.ipa
-      - LiDARtoCAD.xcarchive
-      - /tmp/xcodebuild_logs/*.log
+          zip -r -y "LiDARtoCAD.ipa" Payload
+          echo "=== IPA Contents ==="
+          unzip -l "LiDARtoCAD.ipa" | head -n 20
