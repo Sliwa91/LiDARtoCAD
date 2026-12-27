@@ -1,8 +1,0 @@
-.DS_Store
-*.xcodeproj
-*.xcworkspace
-DerivedData/
-build/
-*.xcarchive
-*.ipa
-Payload/
