@@ -138,7 +138,7 @@ enum CaptureToolMode: String, CaseIterable, Identifiable {
 // MARK: - 2. App Entry Point
 @main
 struct LiDARtoCADApp: App {
-    var body: some Scene {
+    var body: some SwiftUI.Scene {
         WindowGroup {
             TwinMainView()
         }
