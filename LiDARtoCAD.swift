@@ -1,0 +1,1158 @@
+import SwiftUI
+import ARKit
+import RealityKit
+import SceneKit
+import AVFoundation
+import Photos
+import CoreLocation
+import UniformTypeIdentifiers
+import Compression
+
+// MARK: - 1. Twindo-Style Data Models
+enum TwinPinCategory: String, CaseIterable, Identifiable, Codable {
+    case issue      = "Issue / Snag"
+    case asset      = "Equipment / Asset"
+    case meter      = "Meter / Panel"
+    case dimension  = "Measurement"
+    case progress   = "Progress Note"
+    case safety     = "Safety / Hazard"
+    
+    var id: String { rawValue }
+    
+    var symbolName: String {
+        switch self {
+        case .issue:     return "exclamationmark.triangle.fill"
+        case .asset:     return "cube.box.fill"
+        case .meter:     return "bolt.circle.fill"
+        case .dimension: return "ruler.fill"
+        case .progress:  return "checkmark.seal.fill"
+        case .safety:    return "shield.lefthalf.filled"
+        }
+    }
+    
+    var badgeColor: Color {
+        switch self {
+        case .issue:     return .orange
+        case .asset:     return .blue
+        case .meter:     return .yellow
+        case .dimension: return .cyan
+        case .progress:  return .green
+        case .safety:    return .red
+        }
+    }
+}
+
+struct SpatialPin: Identifiable, Codable {
+    var id: UUID = UUID()
+    var title: String
+    var note: String
+    var category: TwinPinCategory
+    var posX: Float
+    var posY: Float
+    var posZ: Float
+    var timestamp: Date = Date()
+    var photoFilename: String? = nil
+    
+    var position: SIMD3<Float> {
+        SIMD3<Float>(posX, posY, posZ)
+    }
+}
+
+struct TwinMeasurement: Identifiable, Codable {
+    var id: UUID = UUID()
+    var label: String
+    var startX: Float; var startY: Float; var startZ: Float
+    var endX: Float;   var endY: Float;   var endZ: Float
+    var timestamp: Date = Date()
+    
+    var distanceMeters: Float {
+        let a = SIMD3<Float>(startX, startY, startZ)
+        let b = SIMD3<Float>(endX, endY, endZ)
+        return simd_distance(a, b)
+    }
+    
+    var distanceFeetInches: String {
+        let totalInches = Int((distanceMeters * 39.3700787).rounded())
+        return "\(totalInches / 12)'-\(totalInches % 12)\""
+    }
+}
+
+struct TwinPhoto: Identifiable, Codable {
+    var id: UUID = UUID()
+    var filename: String
+    var posX: Float; var posY: Float; var posZ: Float
+    var timestamp: Date = Date()
+}
+
+struct TwinCaptureManifest: Codable {
+    var version: Int = 1
+    var projectName: String
+    var scanName: String
+    var capturedAt: Date
+    var latitude: Double?
+    var longitude: Double?
+    var meshVertexCount: Int
+    var meshFaceCount: Int
+    var pins: [SpatialPin]
+    var measurements: [TwinMeasurement]
+    var photos: [TwinPhoto]
+    var worldMapIncluded: Bool
+}
+
+struct SavedTwinScan: Identifiable {
+    let id: UUID
+    var name: String
+    var projectName: String
+    var timestamp: Date
+    var directoryURL: URL
+    var objURL: URL?
+    var worldMapURL: URL?
+    var pins: [SpatialPin]
+    var measurements: [TwinMeasurement]
+    var photos: [TwinPhoto]
+    var vertexCount: Int
+    var faceCount: Int
+    
+    var zipFilename: String {
+        "\(name.replacingOccurrences(of: " ", with: "_"))_TwinPack.zip"
+    }
+}
+
+enum CaptureToolMode: String, CaseIterable, Identifiable {
+    case scan    = "Scan Mesh"
+    case pin     = "Drop Pin"
+    case measure = "Measure"
+    case photo   = "3D Photo"
+    
+    var id: String { rawValue }
+    var icon: String {
+        switch self {
+        case .scan:    return "viewfinder"
+        case .pin:     return "mappin.and.ellipse"
+        case .measure: return "ruler"
+        case .photo:   return "camera.fill"
+        }
+    }
+}
+
+// MARK: - 2. App Entry Point
+@main
+struct LiDARtoCADApp: App {
+    var body: some Scene {
+        WindowGroup {
+            TwinMainView()
+        }
+    }
+}
+
+// MARK: - 3. Main Capture & Review UI
+struct TwinMainView: View {
+    @StateObject private var controller = TwinCaptureController()
+    @State private var showScansDrawer = false
+    @State private var showPinComposer = false
+    @State private var pendingPinPosition: SIMD3<Float>? = nil
+    @State private var showShareSheet = false
+    @State private var shareURL: URL? = nil
+    @State private var showMeshOverlay = true
+    
+    var body: some View {
+        ZStack {
+            ARScanViewContainer(
+                arView: controller.arView,
+                showMesh: showMeshOverlay && controller.isScanning
+            ) { tapPoint in
+                controller.handleScreenTap(at: tapPoint) { hitPos in
+                    pendingPinPosition = hitPos
+                    showPinComposer = true
+                }
+            }
+            .edgesIgnoringSafeArea(.all)
+            
+            VStack(spacing: 10) {
+                // Top Status & Navigation Bar
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(controller.activeScanName)
+                            .font(.caption.bold())
+                            .foregroundColor(.white)
+                        Text(controller.statusMessage)
+                            .font(.caption2)
+                            .foregroundColor(.white.opacity(0.85))
+                            .lineLimit(2)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(.ultraThinMaterial)
+                    .cornerRadius(12)
+                    
+                    Spacer()
+                    
+                    if controller.isScanning {
+                        Button {
+                            showMeshOverlay.toggle()
+                        } label: {
+                            Image(systemName: showMeshOverlay ? "square.grid.3x3.fill" : "square.grid.3x3")
+                                .font(.body.bold())
+                                .padding(10)
+                                .background(showMeshOverlay ? Color.cyan : Color.black.opacity(0.6))
+                                .foregroundColor(.white)
+                                .cornerRadius(12)
+                        }
+                    }
+                    
+                    Button {
+                        showScansDrawer = true
+                    } label: {
+                        Label("Twins (\(controller.savedScans.count))", systemImage: "folder.fill")
+                            .font(.caption.bold())
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .background(Color.blue.opacity(0.9))
+                            .foregroundColor(.white)
+                            .cornerRadius(12)
+                    }
+                }
+                .padding(.horizontal)
+                .padding(.top, 50)
+                
+                // Live Telemetry Strip when scanning
+                if controller.isScanning {
+                    HStack(spacing: 14) {
+                        Label("\(controller.liveVertexCount) pts", systemImage: "circle.grid.3x3")
+                        Label("\(controller.currentPins.count) pins", systemImage: "mappin")
+                        Label("\(controller.currentMeasurements.count) dims", systemImage: "ruler")
+                        Label("\(controller.currentPhotos.count) pics", systemImage: "photo")
+                    }
+                    .font(.caption2.monospacedDigit().bold())
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color.black.opacity(0.6))
+                    .cornerRadius(16)
+                }
+                
+                // Mode Picker while scanning
+                if controller.isScanning && !controller.isPaused {
+                    HStack(spacing: 8) {
+                        ForEach(CaptureToolMode.allCases) { mode in
+                            Button {
+                                controller.toolMode = mode
+                                if mode == .measure {
+                                    controller.pendingMeasureStart = nil
+                                }
+                            } label: {
+                                VStack(spacing: 3) {
+                                    Image(systemName: mode.icon)
+                                        .font(.caption.bold())
+                                    Text(mode.rawValue)
+                                        .font(.caption2.bold())
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .background(controller.toolMode == mode ? Color.orange : Color.black.opacity(0.55))
+                                .foregroundColor(.white)
+                                .cornerRadius(10)
+                            }
+                        }
+                    }
+                    .padding(.horizontal)
+                }
+                
+                Spacer()
+                
+                // Bottom Controls
+                VStack(spacing: 10) {
+                    if !controller.isScanning {
+                        Button {
+                            controller.startNewScan()
+                        } label: {
+                            Label("Start LiDAR Digital Twin Capture", systemImage: "camera.metering.matrix")
+                        }
+                        .buttonStyle(TwinActionButtonStyle(color: .green))
+                    } else {
+                        if controller.toolMode == .photo {
+                            Button {
+                                controller.captureSpatialPhoto()
+                            } label: {
+                                Label("Snap Spatial Photo", systemImage: "camera.circle.fill")
+                            }
+                            .buttonStyle(TwinActionButtonStyle(color: .cyan))
+                        }
+                        
+                        HStack(spacing: 12) {
+                            Button(controller.isPaused ? "Resume" : "Pause") {
+                                controller.togglePause()
+                            }
+                            .buttonStyle(TwinActionButtonStyle(color: .yellow))
+                            
+                            Button("Finish & Save Twin") {
+                                controller.finishAndSaveCurrentScan()
+                            }
+                            .buttonStyle(TwinActionButtonStyle(color: .red))
+                        }
+                    }
+                }
+                .padding(.horizontal)
+                .padding(.bottom, 38)
+            }
+        }
+        .sheet(isPresented: $showPinComposer) {
+            if let pos = pendingPinPosition {
+                PinComposerSheet { title, note, category in
+                    controller.addPin(title: title, note: note, category: category, at: pos)
+                    pendingPinPosition = nil
+                }
+            }
+        }
+        .sheet(isPresented: $showScansDrawer) {
+            SavedTwinsSheet(
+                controller: controller,
+                onExportZIP: { scan in
+                    if let zipURL = controller.exportTwinZipPackage(for: scan) {
+                        showScansDrawer = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                            shareURL = zipURL
+                            showShareSheet = true
+                        }
+                    }
+                },
+                onContinueScan: { scan in
+                    showScansDrawer = false
+                    controller.continueExistingScan(scan)
+                },
+                onExportDXF: { scan in
+                    if let dxfURL = controller.exportTwinDXF(for: scan) {
+                        showScansDrawer = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                            shareURL = dxfURL
+                            showShareSheet = true
+                        }
+                    }
+                }
+            )
+        }
+        .sheet(isPresented: $showShareSheet) {
+            if let url = shareURL {
+                TwinShareSheet(items: [url])
+            }
+        }
+    }
+}
+
+// MARK: - 4. Pin Composer Sheet
+struct PinComposerSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var title = ""
+    @State private var note = ""
+    @State private var category: TwinPinCategory = .asset
+    var onSave: (String, String, TwinPinCategory) -> Void
+    
+    var body: some View {
+        NavigationView {
+            Form {
+                Section(header: Text("Pin Category")) {
+                    Picker("Category", selection: $category) {
+                        ForEach(TwinPinCategory.allCases) { cat in
+                            Label(cat.rawValue, systemImage: cat.symbolName).tag(cat)
+                        }
+                    }
+                }
+                Section(header: Text("Details")) {
+                    TextField("Title (e.g. Panel LP-1, Crack, Valve V4)", text: $title)
+                    TextField("Field Note / Observation", text: $note, axis: .vertical)
+                        .lineLimit(3...6)
+                }
+            }
+            .navigationTitle("Add 3D Spatial Pin")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Drop Pin") {
+                        let finalTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            ? category.rawValue
+                            : title.trimmingCharacters(in: .whitespacesAndNewlines)
+                        onSave(finalTitle, note.trimmingCharacters(in: .whitespacesAndNewlines), category)
+                        dismiss()
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 5. Saved Digital Twins List & 3D Viewer
+struct SavedTwinsSheet: View {
+    @ObservedObject var controller: TwinCaptureController
+    var onExportZIP: (SavedTwinScan) -> Void
+    var onContinueScan: (SavedTwinScan) -> Void
+    var onExportDXF: (SavedTwinScan) -> Void
+    @Environment(\.dismiss) private var dismiss
+    
+    var body: some View {
+        NavigationView {
+            List {
+                if controller.savedScans.isEmpty {
+                    Text("No saved digital twins yet. Tap 'Start LiDAR Digital Twin Capture' to begin.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                } else {
+                    ForEach(controller.savedScans) { scan in
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text(scan.name)
+                                    .font(.headline)
+                                Spacer()
+                                Text(scan.timestamp.formatted(date: .abbreviated, time: .shortened))
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            }
+                            Text("Mesh: \(scan.vertexCount) verts / \(scan.faceCount) faces • \(scan.pins.count) pins • \(scan.measurements.count) dims • \(scan.photos.count) photos")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                            
+                            HStack(spacing: 8) {
+                                NavigationLink(destination: Twin3DInspectorView(scan: scan)) {
+                                    Text("Inspect 3D")
+                                        .font(.caption.bold())
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(Color.purple)
+                                        .foregroundColor(.white)
+                                        .cornerRadius(8)
+                                }
+                                .buttonStyle(.plain)
+                                
+                                Button("Continue Scan") {
+                                    onContinueScan(scan)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.green)
+                                .font(.caption.bold())
+                                
+                                Button("Export .DXF") {
+                                    onExportDXF(scan)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.teal)
+                                .font(.caption.bold())
+                                
+                                Button("Export .ZIP") {
+                                    onExportZIP(scan)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.orange)
+                                .font(.caption.bold())
+                            }
+                            .padding(.top, 2)
+                        }
+                        .padding(.vertical, 4)
+                    }
+                    .onDelete { offsets in
+                        controller.deleteScans(at: offsets)
+                    }
+                }
+            }
+            .navigationTitle("Saved Digital Twins")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+struct Twin3DInspectorView: View {
+    let scan: SavedTwinScan
+    
+    var body: some View {
+        VStack(spacing: 0) {
+            if let objURL = scan.objURL {
+                SceneKitOBJViewer(url: objURL, pins: scan.pins, measurements: scan.measurements)
+                    .edgesIgnoringSafeArea(.bottom)
+            } else {
+                ContentUnavailableView("No Mesh Found", systemImage: "cube.transparent")
+            }
+            
+            List {
+                if !scan.pins.isEmpty {
+                    Section(header: Text("Spatial Pins (\(scan.pins.count))")) {
+                        ForEach(scan.pins) { pin in
+                            HStack {
+                                Image(systemName: pin.category.symbolName)
+                                    .foregroundColor(pin.category.badgeColor)
+                                VStack(alignment: .leading) {
+                                    Text(pin.title).font(.subheadline.bold())
+                                    if !pin.note.isEmpty {
+                                        Text(pin.note).font(.caption).foregroundColor(.secondary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !scan.measurements.isEmpty {
+                    Section(header: Text("Measurements (\(scan.measurements.count))")) {
+                        ForEach(scan.measurements) { dim in
+                            HStack {
+                                Text(dim.label).font(.subheadline)
+                                Spacer()
+                                Text(dim.distanceFeetInches).font(.subheadline.monospacedDigit().bold())
+                            }
+                        }
+                    }
+                }
+            }
+            .frame(maxHeight: 240)
+        }
+        .navigationTitle(scan.name)
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// MARK: - 6. Core ARKit / LiDAR Capture Controller
+class TwinCaptureController: NSObject, ObservableObject, ARSessionDelegate, CLLocationManagerDelegate {
+    @Published var savedScans: [SavedTwinScan] = []
+    @Published var currentPins: [SpatialPin] = []
+    @Published var currentMeasurements: [TwinMeasurement] = []
+    @Published var currentPhotos: [TwinPhoto] = []
+    @Published var isScanning = false
+    @Published var isPaused = false
+    @Published var toolMode: CaptureToolMode = .scan
+    @Published var activeScanName = "Twin_01"
+    @Published var statusMessage = "Ready to capture LiDAR digital twin"
+    @Published var liveVertexCount = 0
+    @Published var pendingMeasureStart: SIMD3<Float>? = nil
+    
+    let arView = ARView(frame: .zero)
+    private let locationManager = CLLocationManager()
+    private var lastLocation: CLLocation?
+    private var activeScanDir: URL?
+    private var continuingScanID: UUID?
+    
+    override init() {
+        super.init()
+        arView.session.delegate = self
+        arView.automaticallyConfigureSession = false
+        arView.environment.sceneUnderstanding.options = [.occlusion, .receivesLighting]
+        
+        locationManager.delegate = self
+        locationManager.requestWhenInUseAuthorization()
+        locationManager.startUpdatingLocation()
+        
+        loadSavedScansFromDisk()
+    }
+    
+    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        lastLocation = locations.last
+    }
+    
+    func startNewScan() {
+        guard ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) else {
+            statusMessage = "LiDAR scanner is required on this device."
+            return
+        }
+        continuingScanID = nil
+        let index = savedScans.count + 1
+        activeScanName = String(format: "Twin_%02d", index)
+        activeScanDir = makeScanDirectory(for: activeScanName)
+        
+        currentPins.removeAll()
+        currentMeasurements.removeAll()
+        currentPhotos.removeAll()
+        pendingMeasureStart = nil
+        
+        let config = ARWorldTrackingConfiguration()
+        config.sceneReconstruction = .meshWithClassification
+        config.planeDetection = [.horizontal, .vertical]
+        config.environmentTexturing = .automatic
+        arView.session.run(config, options: [.resetTracking, .removeExistingAnchors])
+        
+        isScanning = true
+        isPaused = false
+        toolMode = .scan
+        statusMessage = "Scanning... Walk slowly to build mesh."
+    }
+    
+    /// Twindo-style relocalization: loads the saved ARWorldMap so scanning continues in the same coordinate space
+    func continueExistingScan(_ scan: SavedTwinScan) {
+        guard ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) else {
+            statusMessage = "LiDAR scanner is required on this device."
+            return
+        }
+        continuingScanID = scan.id
+        activeScanName = scan.name
+        activeScanDir = scan.directoryURL
+        currentPins = scan.pins
+        currentMeasurements = scan.measurements
+        currentPhotos = scan.photos
+        pendingMeasureStart = nil
+        
+        let config = ARWorldTrackingConfiguration()
+        config.sceneReconstruction = .meshWithClassification
+        config.planeDetection = [.horizontal, .vertical]
+        config.environmentTexturing = .automatic
+        
+        if let mapURL = scan.worldMapURL,
+           let mapData = try? Data(contentsOf: mapURL),
+           let worldMap = try? NSKeyedUnarchiver.unarchivedObject(ofClass: ARWorldMap.self, from: mapData) {
+            config.initialWorldMap = worldMap
+            statusMessage = "Relocalizing \(scan.name)... Point at a previously scanned wall."
+        } else {
+            statusMessage = "Continuing \(scan.name) (no saved world map found)."
+        }
+        
+        arView.session.run(config, options: [])
+        isScanning = true
+        isPaused = false
+        toolMode = .scan
+    }
+    
+    func togglePause() {
+        if isPaused {
+            if let cfg = arView.session.configuration {
+                arView.session.run(cfg, options: [])
+            }
+            isPaused = false
+            statusMessage = "Scan resumed."
+        } else {
+            arView.session.pause()
+            isPaused = true
+            statusMessage = "Scan paused."
+        }
+    }
+    
+    func handleScreenTap(at point: CGPoint, onRequestPinComposer: (SIMD3<Float>) -> Void) {
+        guard isScanning, !isPaused else { return }
+        guard let result = arView.raycast(from: point, allowing: .estimatedPlane, alignment: .any).first else {
+            statusMessage = "No surface hit — aim at a scanned surface."
+            return
+        }
+        let col = result.worldTransform.columns.3
+        let hitPos = SIMD3<Float>(col.x, col.y, col.z)
+        
+        switch toolMode {
+        case .scan:
+            break
+        case .pin:
+            onRequestPinComposer(hitPos)
+        case .measure:
+            if let start = pendingMeasureStart {
+                let dim = TwinMeasurement(
+                    label: "Dim \(currentMeasurements.count + 1)",
+                    startX: start.x, startY: start.y, startZ: start.z,
+                    endX: hitPos.x, endY: hitPos.y, endZ: hitPos.z
+                )
+                currentMeasurements.append(dim)
+                pendingMeasureStart = nil
+                statusMessage = "Measured: \(dim.distanceFeetInches)"
+            } else {
+                pendingMeasureStart = hitPos
+                statusMessage = "Tap second point to finish measurement."
+            }
+        case .photo:
+            captureSpatialPhoto()
+        }
+    }
+    
+    func addPin(title: String, note: String, category: TwinPinCategory, at pos: SIMD3<Float>) {
+        let pin = SpatialPin(title: title, note: note, category: category, posX: pos.x, posY: pos.y, posZ: pos.z)
+        currentPins.append(pin)
+        statusMessage = "Pinned: \(title)"
+    }
+    
+    func captureSpatialPhoto() {
+        guard let frame = arView.session.currentFrame, let dir = activeScanDir else { return }
+        let ciImage = CIImage(cvPixelBuffer: frame.capturedImage).oriented(.right)
+        let context = CIContext()
+        guard let cgImage = context.createCGImage(ciImage, from: ciImage.extent) else { return }
+        let uiImage = UIImage(cgImage: cgImage)
+        guard let jpegData = uiImage.jpegData(compressionQuality: 0.82) else { return }
+        
+        let filename = String(format: "photo_%03d.jpg", currentPhotos.count + 1)
+        let photoURL = dir.appendingPathComponent(filename)
+        try? jpegData.write(to: photoURL, options: .atomic)
+        
+        let t = frame.camera.transform.columns.3
+        currentPhotos.append(TwinPhoto(filename: filename, posX: t.x, posY: t.y, posZ: t.z))
+        statusMessage = "Saved spatial photo \(filename)"
+    }
+    
+    func finishAndSaveCurrentScan() {
+        guard let dir = activeScanDir else { return }
+        statusMessage = "Exporting mesh & ARWorldMap..."
+        
+        let (objURL, vCount, fCount) = exportCurrentMeshOBJ(to: dir, baseName: activeScanName)
+        let worldMapURL = dir.appendingPathComponent("\(activeScanName).arworldmap")
+        
+        arView.session.getCurrentWorldMap { [weak self] worldMap, _ in
+            guard let self = self else { return }
+            var mapSaved = false
+            if let map = worldMap,
+               let data = try? NSKeyedArchiver.archivedData(withRootObject: map, requiringSecureCoding: true) {
+                try? data.write(to: worldMapURL, options: .atomic)
+                mapSaved = true
+            }
+            
+            let manifest = TwinCaptureManifest(
+                projectName: "Default Project",
+                scanName: self.activeScanName,
+                capturedAt: Date(),
+                latitude: self.lastLocation?.coordinate.latitude,
+                longitude: self.lastLocation?.coordinate.longitude,
+                meshVertexCount: vCount,
+                meshFaceCount: fCount,
+                pins: self.currentPins,
+                measurements: self.currentMeasurements,
+                photos: self.currentPhotos,
+                worldMapIncluded: mapSaved
+            )
+            
+            let manifestURL = dir.appendingPathComponent("manifest.json")
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            encoder.dateEncodingStrategy = .iso8601
+            if let mData = try? encoder.encode(manifest) {
+                try? mData.write(to: manifestURL, options: .atomic)
+            }
+            
+            DispatchQueue.main.async {
+                self.arView.session.pause()
+                self.isScanning = false
+                self.isPaused = false
+                
+                let saved = SavedTwinScan(
+                    id: self.continuingScanID ?? UUID(),
+                    name: self.activeScanName,
+                    projectName: "Default Project",
+                    timestamp: Date(),
+                    directoryURL: dir,
+                    objURL: objURL,
+                    worldMapURL: mapSaved ? worldMapURL : nil,
+                    pins: self.currentPins,
+                    measurements: self.currentMeasurements,
+                    photos: self.currentPhotos,
+                    vertexCount: vCount,
+                    faceCount: fCount
+                )
+                
+                if let idx = self.savedScans.firstIndex(where: { $0.id == saved.id }) {
+                    self.savedScans[idx] = saved
+                } else {
+                    self.savedScans.insert(saved, at: 0)
+                }
+                self.continuingScanID = nil
+                self.statusMessage = "Saved \(saved.name) (\(vCount) verts, \(saved.pins.count) pins)"
+            }
+        }
+    }
+    
+    func session(_ session: ARSession, didUpdate anchors: [ARAnchor]) {
+        guard isScanning, let frame = session.currentFrame else { return }
+        let verts = frame.anchors.compactMap { $0 as? ARMeshAnchor }.reduce(0) { $0 + $1.geometry.vertices.count }
+        DispatchQueue.main.async {
+            self.liveVertexCount = verts
+        }
+    }
+    
+    private func makeScanDirectory(for name: String) -> URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let dir = docs.appendingPathComponent("Twins/\(name)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+    
+    private func loadSavedScansFromDisk() {
+        let fm = FileManager.default
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let twinsRoot = docs.appendingPathComponent("Twins", isDirectory: true)
+        guard let subdirs = try? fm.contentsOfDirectory(at: twinsRoot, includingPropertiesForKeys: nil) else { return }
+        
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        
+        var loaded: [SavedTwinScan] = []
+        for dir in subdirs where dir.hasDirectoryPath {
+            let manifestURL = dir.appendingPathComponent("manifest.json")
+            guard let data = try? Data(contentsOf: manifestURL),
+                  let manifest = try? decoder.decode(TwinCaptureManifest.self, from: data) else { continue }
+            
+            let objURL = dir.appendingPathComponent("\(manifest.scanName).obj")
+            let mapURL = dir.appendingPathComponent("\(manifest.scanName).arworldmap")
+            loaded.append(SavedTwinScan(
+                id: UUID(),
+                name: manifest.scanName,
+                projectName: manifest.projectName,
+                timestamp: manifest.capturedAt,
+                directoryURL: dir,
+                objURL: fm.fileExists(atPath: objURL.path) ? objURL : nil,
+                worldMapURL: fm.fileExists(atPath: mapURL.path) ? mapURL : nil,
+                pins: manifest.pins,
+                measurements: manifest.measurements,
+                photos: manifest.photos,
+                vertexCount: manifest.meshVertexCount,
+                faceCount: manifest.meshFaceCount
+            ))
+        }
+        self.savedScans = loaded.sorted { $0.timestamp > $1.timestamp }
+    }
+    
+    func deleteScans(at offsets: IndexSet) {
+        let fm = FileManager.default
+        for idx in offsets {
+            try? fm.removeItem(at: savedScans[idx].directoryURL)
+        }
+        savedScans.remove(atOffsets: offsets)
+    }
+    
+    private func exportCurrentMeshOBJ(to dir: URL, baseName: String) -> (URL?, Int, Int) {
+        guard let frame = arView.session.currentFrame else { return (nil, 0, 0) }
+        let meshAnchors = frame.anchors.compactMap { $0 as? ARMeshAnchor }
+        guard !meshAnchors.isEmpty else { return (nil, 0, 0) }
+        
+        var obj = "# LiDARtoCAD LiDAR Mesh (Meters, Y-Up)\no \(baseName)\n"
+        var vOffset = 1
+        var totalVerts = 0
+        var totalFaces = 0
+        
+        for anchor in meshAnchors {
+            let geom = anchor.geometry
+            let vertices = geom.vertices
+            let faces = geom.faces
+            let t = anchor.transform
+            
+            for i in 0..<vertices.count {
+                let ptr = vertices.buffer.contents().advanced(by: vertices.offset + vertices.stride * i)
+                let local = ptr.assumingMemoryBound(to: SIMD3<Float>.self).pointee
+                let world = t * SIMD4<Float>(local.x, local.y, local.z, 1.0)
+                obj += String(format: "v %.4f %.4f %.4f\n", world.x, world.y, world.z)
+            }
+            
+            let idxSize = faces.bytesPerIndex
+            let idxPerFace = faces.indexCountPerPrimitive
+            for i in 0..<faces.count {
+                let fPtr = faces.buffer.contents().advanced(by: i * idxPerFace * idxSize)
+                var idxs: [Int] = []
+                for j in 0..<idxPerFace {
+                    let ePtr = fPtr.advanced(by: j * idxSize)
+                    let raw = idxSize == 4
+                        ? Int(ePtr.assumingMemoryBound(to: UInt32.self).pointee)
+                        : Int(ePtr.assumingMemoryBound(to: UInt16.self).pointee)
+                    idxs.append(raw + vOffset)
+                }
+                if idxs.count == 3 {
+                    obj += "f \(idxs[0]) \(idxs[1]) \(idxs[2])\n"
+                    totalFaces += 1
+                }
+            }
+            vOffset += vertices.count
+            totalVerts += vertices.count
+        }
+        
+        let outURL = dir.appendingPathComponent("\(baseName).obj")
+        try? obj.write(to: outURL, atomically: true, encoding: .utf8)
+        return (outURL, totalVerts, totalFaces)
+    }
+    
+
+    /// Exports a standalone 3D ASCII DXF file (AutoCAD R12 compatible) containing:
+    /// - Layer "MESH": 3DFACE triangles converted from the scan's .OBJ mesh
+    /// - Layer "PINS": POINT markers + TEXT labels for each spatial pin
+    /// - Layer "MEASUREMENTS": 3D LINE segments + TEXT distance labels
+    func exportTwinDXF(for scan: SavedTwinScan) -> URL? {
+        var dxf = """
+        0
+        SECTION
+        2
+        HEADER
+        9
+        $ACADVER
+        1
+        AC1009
+        9
+        $INSUNITS
+        70
+        6
+        0
+        ENDSEC
+        0
+        SECTION
+        2
+        TABLES
+        0
+        TABLE
+        2
+        LAYER
+        70
+        3
+        0
+        LAYER
+        2
+        MESH
+        70
+        0
+        62
+        8
+        6
+        CONTINUOUS
+        0
+        LAYER
+        2
+        PINS
+        70
+        0
+        62
+        1
+        6
+        CONTINUOUS
+        0
+        LAYER
+        2
+        MEASUREMENTS
+        70
+        0
+        62
+        4
+        6
+        CONTINUOUS
+        0
+        ENDTAB
+        0
+        ENDSEC
+        0
+        SECTION
+        2
+        ENTITIES
+        
+        """
+        
+        // 1. Convert OBJ mesh vertices & faces -> DXF 3DFACE entities
+        // Note: ARKit/OBJ uses Y-up; CAD/DXF uses Z-up (mapped as x->X, -z->Y, y->Z)
+        if let objURL = scan.objURL,
+           let objText = try? String(contentsOf: objURL, encoding: .utf8) {
+            var vertices: [SIMD3<Float>] = []
+            for rawLine in objText.split(whereSeparator: \.isNewline) {
+                let line = rawLine.trimmingCharacters(in: .whitespaces)
+                if line.hasPrefix("v ") {
+                    let parts = line.split(separator: " ")
+                    if parts.count >= 4,
+                       let x = Float(parts[1]),
+                       let y = Float(parts[2]),
+                       let z = Float(parts[3]) {
+                        vertices.append(SIMD3<Float>(x, y, z))
+                    }
+                } else if line.hasPrefix("f ") {
+                    let parts = line.split(separator: " ")
+                    if parts.count >= 4 {
+                        let i0 = Int(parts[1].split(separator: "/").first ?? "") ?? 0
+                        let i1 = Int(parts[2].split(separator: "/").first ?? "") ?? 0
+                        let i2 = Int(parts[3].split(separator: "/").first ?? "") ?? 0
+                        if i0 > 0, i1 > 0, i2 > 0,
+                           i0 <= vertices.count, i1 <= vertices.count, i2 <= vertices.count {
+                            let v0 = vertices[i0 - 1]
+                            let v1 = vertices[i1 - 1]
+                            let v2 = vertices[i2 - 1]
+                            dxf += Self.dxf3DFace(layer: "MESH", v0: v0, v1: v1, v2: v2)
+                        }
+                    }
+                }
+            }
+        }
+        
+        // 2. Spatial Pins -> POINT + TEXT on layer "PINS"
+        for pin in scan.pins {
+            let p = Self.toCAD(pin.position)
+            dxf += String(format: "0\nPOINT\n8\nPINS\n10\n%.4f\n20\n%.4f\n30\n%.4f\n", p.x, p.y, p.z)
+            let safeTitle = pin.title.replacingOccurrences(of: "\n", with: " ")
+            dxf += String(format: "0\nTEXT\n8\nPINS\n10\n%.4f\n20\n%.4f\n30\n%.4f\n40\n0.12\n1\n[%@] %@\n",
+                          p.x + 0.05, p.y + 0.05, p.z, pin.category.rawValue, safeTitle)
+        }
+        
+        // 3. Measurements -> 3D LINE + midpoint TEXT on layer "MEASUREMENTS"
+        for dim in scan.measurements {
+            let a = Self.toCAD(SIMD3<Float>(dim.startX, dim.startY, dim.startZ))
+            let b = Self.toCAD(SIMD3<Float>(dim.endX, dim.endY, dim.endZ))
+            let mid = (a + b) * 0.5
+            dxf += String(format: "0\nLINE\n8\nMEASUREMENTS\n10\n%.4f\n20\n%.4f\n30\n%.4f\n11\n%.4f\n21\n%.4f\n31\n%.4f\n",
+                          a.x, a.y, a.z, b.x, b.y, b.z)
+            dxf += String(format: "0\nTEXT\n8\nMEASUREMENTS\n10\n%.4f\n20\n%.4f\n30\n%.4f\n40\n0.12\n1\n%@: %@\n",
+                          mid.x, mid.y, mid.z + 0.05, dim.label, dim.distanceFeetInches)
+        }
+        
+        dxf += "0\nENDSEC\n0\nEOF\n"
+        
+        let safeName = scan.name.replacingOccurrences(of: " ", with: "_")
+        let outURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(safeName)_3D.dxf")
+        do {
+            try dxf.write(to: outURL, atomically: true, encoding: .utf8)
+            statusMessage = "Exported \(safeName)_3D.dxf"
+            return outURL
+        } catch {
+            statusMessage = "DXF export failed: \(error.localizedDescription)"
+            return nil
+        }
+    }
+    
+    /// Converts ARKit/OBJ right-handed Y-up coordinates to CAD right-handed Z-up (x -> X, -z -> Y, y -> Z)
+    private static func toCAD(_ v: SIMD3<Float>) -> SIMD3<Float> {
+        SIMD3<Float>(v.x, -v.z, v.y)
+    }
+    
+    private static func dxf3DFace(layer: String, v0: SIMD3<Float>, v1: SIMD3<Float>, v2: SIMD3<Float>) -> String {
+        let a = toCAD(v0)
+        let b = toCAD(v1)
+        let c = toCAD(v2)
+        // AutoCAD 3DFACE requires 4 corners; repeat the 3rd vertex for triangles
+        return String(
+            format: "0\n3DFACE\n8\n%@\n10\n%.4f\n20\n%.4f\n30\n%.4f\n11\n%.4f\n21\n%.4f\n31\n%.4f\n12\n%.4f\n22\n%.4f\n32\n%.4f\n13\n%.4f\n23\n%.4f\n33\n%.4f\n",
+            layer,
+            a.x, a.y, a.z,
+            b.x, b.y, b.z,
+            c.x, c.y, c.z,
+            c.x, c.y, c.z
+        )
+    }
+
+    /// Exports a Twindo-style debug/transfer .ZIP containing the mesh, manifest, world map, and spatial photos
+    func exportTwinZipPackage(for scan: SavedTwinScan) -> URL? {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(at: scan.directoryURL, includingPropertiesForKeys: nil) else { return nil }
+        var entries: [(name: String, data: Data)] = []
+        for file in files {
+            if let data = try? Data(contentsOf: file) {
+                entries.append((name: file.lastPathComponent, data: data))
+            }
+        }
+        guard !entries.isEmpty else { return nil }
+        let zipData = Self.createZipArchive(entries: entries)
+        let outURL = FileManager.default.temporaryDirectory.appendingPathComponent(scan.zipFilename)
+        try? zipData.write(to: outURL, options: .atomic)
+        return outURL
+    }
+    
+    private static func createZipArchive(entries: [(name: String, data: Data)]) -> Data {
+        var archive = Data()
+        var centralDir = Data()
+        var localOffset: UInt32 = 0
+        
+        func appendU16(_ d: inout Data, _ v: UInt16) { var le = v.littleEndian; withUnsafeBytes(of: &le) { d.append(contentsOf: $0) } }
+        func appendU32(_ d: inout Data, _ v: UInt32) { var le = v.littleEndian; withUnsafeBytes(of: &le) { d.append(contentsOf: $0) } }
+        func crc32(_ data: Data) -> UInt32 {
+            var crc: UInt32 = 0xFFFFFFFF
+            for b in data {
+                crc ^= UInt32(b)
+                for _ in 0..<8 { crc = (crc >> 1) ^ ((crc & 1) != 0 ? 0xEDB88320 : 0) }
+            }
+            return ~crc
+        }
+        
+        for entry in entries {
+            let nameData = Data(entry.name.utf8)
+            let checksum = crc32(entry.data)
+            let size = UInt32(entry.data.count)
+            
+            appendU32(&archive, 0x04034b50); appendU16(&archive, 20); appendU16(&archive, 0); appendU16(&archive, 0)
+            appendU16(&archive, 0); appendU16(&archive, 0); appendU32(&archive, checksum); appendU32(&archive, size); appendU32(&archive, size)
+            appendU16(&archive, UInt16(nameData.count)); appendU16(&archive, 0)
+            archive.append(nameData); archive.append(entry.data)
+            
+            appendU32(&centralDir, 0x02014b50); appendU16(&centralDir, 20); appendU16(&centralDir, 20); appendU16(&centralDir, 0); appendU16(&centralDir, 0)
+            appendU16(&centralDir, 0); appendU16(&centralDir, 0); appendU32(&centralDir, checksum); appendU32(&centralDir, size); appendU32(&centralDir, size)
+            appendU16(&centralDir, UInt16(nameData.count)); appendU16(&centralDir, 0); appendU16(&centralDir, 0)
+            appendU16(&centralDir, 0); appendU16(&centralDir, 0); appendU32(&centralDir, 0); appendU32(&centralDir, localOffset)
+            centralDir.append(nameData)
+            localOffset = UInt32(archive.count)
+        }
+        
+        let cdOffset = UInt32(archive.count)
+        let cdSize = UInt32(centralDir.count)
+        archive.append(centralDir)
+        appendU32(&archive, 0x06054b50); appendU16(&archive, 0); appendU16(&archive, 0)
+        appendU16(&archive, UInt16(entries.count)); appendU16(&archive, UInt16(entries.count))
+        appendU32(&archive, cdSize); appendU32(&archive, cdOffset); appendU16(&archive, 0)
+        return archive
+    }
+}
+
+// MARK: - 7. UIKit / SceneKit Bridges
+struct ARScanViewContainer: UIViewRepresentable {
+    let arView: ARView
+    var showMesh: Bool
+    var onTap: (CGPoint) -> Void
+    
+    func makeUIView(context: Context) -> ARView {
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
+        arView.addGestureRecognizer(tap)
+        return arView
+    }
+    
+    func updateUIView(_ uiView: ARView, context: Context) {
+        if showMesh {
+            uiView.debugOptions.insert(.showSceneUnderstanding)
+        } else {
+            uiView.debugOptions.remove(.showSceneUnderstanding)
+        }
+    }
+    
+    func makeCoordinator() -> Coordinator { Coordinator(onTap: onTap) }
+    
+    class Coordinator: NSObject {
+        var onTap: (CGPoint) -> Void
+        init(onTap: @escaping (CGPoint) -> Void) { self.onTap = onTap }
+        @objc func handleTap(_ gesture: UITapGestureRecognizer) {
+            onTap(gesture.location(in: gesture.view))
+        }
+    }
+}
+
+struct SceneKitOBJViewer: UIViewRepresentable {
+    let url: URL
+    let pins: [SpatialPin]
+    let measurements: [TwinMeasurement]
+    
+    func makeUIView(context: Context) -> SCNView {
+        let scnView = SCNView()
+        scnView.allowsCameraControl = true
+        scnView.autoenablesDefaultLighting = true
+        scnView.backgroundColor = .black
+        
+        if let scene = try? SCNScene(url: url, options: nil) {
+            for pin in pins {
+                let sphere = SCNSphere(radius: 0.06)
+                sphere.firstMaterial?.diffuse.contents = UIColor(pin.category.badgeColor)
+                let node = SCNNode(geometry: sphere)
+                node.position = SCNVector3(pin.posX, pin.posY, pin.posZ)
+                scene.rootNode.addChildNode(node)
+            }
+            scnView.scene = scene
+        }
+        return scnView
+    }
+    
+    func updateUIView(_ uiView: SCNView, context: Context) {}
+}
+
+struct TwinShareSheet: UIViewControllerRepresentable {
+    var items: [Any]
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+struct TwinActionButtonStyle: ButtonStyle {
+    var color: Color
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.headline)
+            .foregroundColor(.white)
+            .frame(maxWidth: .infinity)
+            .padding()
+            .background(color)
+            .cornerRadius(12)
+            .scaleEffect(configuration.isPressed ? 0.96 : 1.0)
+    }
+}
