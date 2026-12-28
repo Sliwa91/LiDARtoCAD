@@ -417,13 +417,15 @@ struct NewScanSetupSheet: View {
     @Environment(\.dismiss) private var dismiss
     let existingProjects: [String]
     @State private var scanName: String
-    @State private var projectName: String
+    @State private var selectedProject: String
+    @State private var newProjectName: String = ""
+    @State private var isCreatingNewProject: Bool = false
     var onStart: (String, String) -> Void
     
     init(existingProjects: [String], defaultProject: String, defaultScanName: String, onStart: @escaping (String, String) -> Void) {
         self.existingProjects = existingProjects
         self._scanName = State(initialValue: defaultScanName)
-        self._projectName = State(initialValue: defaultProject)
+        self._selectedProject = State(initialValue: defaultProject)
         self.onStart = onStart
     }
     
@@ -434,9 +436,12 @@ struct NewScanSetupSheet: View {
                     TextField("e.g. Substation_Room_A", text: $scanName)
                 }
                 Section(header: Text("Project Folder")) {
-                    TextField("e.g. Default Project", text: $projectName)
-                    if !existingProjects.isEmpty {
-                        Picker("Existing Folders", selection: $projectName) {
+                    Toggle("Create New Project", isOn: $isCreatingNewProject)
+                    if isCreatingNewProject {
+                        TextField("New Project Name", text: $newProjectName)
+                            .textInputAutocapitalization(.words)
+                    } else if !existingProjects.isEmpty {
+                        Picker("Select Project", selection: $selectedProject) {
                             ForEach(existingProjects, id: \.self) { proj in
                                 Text(proj).tag(proj)
                             }
@@ -453,7 +458,8 @@ struct NewScanSetupSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Start Scan") {
                         let cleanScan = TwinCaptureController.sanitizeName(scanName, fallback: "Twin_01")
-                        let cleanProj = TwinCaptureController.sanitizeName(projectName, fallback: "Default Project")
+                        let rawProj = isCreatingNewProject ? newProjectName : selectedProject
+                        let cleanProj = TwinCaptureController.sanitizeName(rawProj, fallback: "Default Project")
                         onStart(cleanScan, cleanProj)
                         dismiss()
                     }
@@ -469,14 +475,16 @@ struct EditScanSheet: View {
     let scan: SavedTwinScan
     let existingProjects: [String]
     @State private var scanName: String
-    @State private var projectName: String
+    @State private var selectedProject: String
+    @State private var newProjectName: String = ""
+    @State private var isCreatingNewProject: Bool = false
     var onSave: (String, String) -> Void
     
     init(scan: SavedTwinScan, existingProjects: [String], onSave: @escaping (String, String) -> Void) {
         self.scan = scan
         self.existingProjects = existingProjects
         self._scanName = State(initialValue: scan.name)
-        self._projectName = State(initialValue: scan.projectName)
+        self._selectedProject = State(initialValue: scan.projectName)
         self.onSave = onSave
     }
     
@@ -487,9 +495,12 @@ struct EditScanSheet: View {
                     TextField("Scan Name", text: $scanName)
                 }
                 Section(header: Text("Project Folder")) {
-                    TextField("Project Folder", text: $projectName)
-                    if !existingProjects.isEmpty {
-                        Picker("Move to Folder", selection: $projectName) {
+                    Toggle("Create New Project", isOn: $isCreatingNewProject)
+                    if isCreatingNewProject {
+                        TextField("New Project Name", text: $newProjectName)
+                            .textInputAutocapitalization(.words)
+                    } else if !existingProjects.isEmpty {
+                        Picker("Move to Project", selection: $selectedProject) {
                             ForEach(existingProjects, id: \.self) { proj in
                                 Text(proj).tag(proj)
                             }
@@ -506,7 +517,8 @@ struct EditScanSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
                         let cleanScan = TwinCaptureController.sanitizeName(scanName, fallback: scan.name)
-                        let cleanProj = TwinCaptureController.sanitizeName(projectName, fallback: scan.projectName)
+                        let rawProj = isCreatingNewProject ? newProjectName : selectedProject
+                        let cleanProj = TwinCaptureController.sanitizeName(rawProj, fallback: scan.projectName)
                         onSave(cleanScan, cleanProj)
                         dismiss()
                     }
@@ -532,6 +544,8 @@ struct SavedTwinsSheet: View {
     @State private var showImportPicker: Bool = false
     @State private var importAlertMessage: String? = nil
     @State private var showImportAlert: Bool = false
+    @State private var showNewProjectAlert: Bool = false
+    @State private var newProjectInput: String = "" 
     
     private var filterOptions: [String] {
         ["All Projects"] + controller.allProjectNames
@@ -559,12 +573,24 @@ struct SavedTwinsSheet: View {
             List {
                 // Project Filter & Bulk Archive Controls
                 Section {
-                    Picker("Project Folder", selection: $selectedProjectFilter) {
-                        ForEach(filterOptions, id: \.self) { option in
-                            Text(option).tag(option)
+                    HStack {
+                        Picker("Project Folder", selection: $selectedProjectFilter) {
+                            ForEach(filterOptions, id: \.self) { option in
+                                Text(option).tag(option)
+                            }
                         }
+                        .pickerStyle(.menu)
+                        Spacer()
+                        Button {
+                            newProjectInput = ""
+                            showNewProjectAlert = true
+                        } label: {
+                            Label("New Project", systemImage: "folder.badge.plus")
+                                .font(.caption.bold())
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.green)
                     }
-                    .pickerStyle(.menu)
                     
                     HStack(spacing: 10) {
                         Button {
@@ -736,6 +762,16 @@ struct SavedTwinsSheet: View {
             } message: {
                 Text(importAlertMessage ?? "")
             }
+            .alert("Create New Project", isPresented: $showNewProjectAlert) {
+                TextField("Project Name", text: $newProjectInput)
+                Button("Cancel", role: .cancel) {}
+                Button("Create") {
+                    let created = controller.createProject(name: newProjectInput)
+                    selectedProjectFilter = created
+                }
+            } message: {
+                Text("Enter a name for the new project folder.")
+            }
         }
     }
 }
@@ -808,11 +844,28 @@ class TwinCaptureController: NSObject, ObservableObject, ARSessionDelegate, CLLo
     @Published var activeScanName = "Twin_01"
     @Published var activeProjectName = "Default Project"
     
+    @Published var customProjects: [String] = []
+    
     var allProjectNames: [String] {
         var names = Set(savedScans.map { $0.projectName })
+        names.formUnion(customProjects)
         names.insert("Default Project")
         if !activeProjectName.isEmpty { names.insert(activeProjectName) }
         return names.sorted()
+    }
+    
+    @discardableResult
+    func createProject(name: String) -> String {
+        let clean = Self.sanitizeName(name, fallback: "New Project")
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let projDir = docs.appendingPathComponent("Twins/\(clean)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: projDir, withIntermediateDirectories: true)
+        if !customProjects.contains(clean) {
+            customProjects.append(clean)
+        }
+        activeProjectName = clean
+        statusMessage = "Created project: \(clean)"
+        return clean
     }
     
     func suggestedNextScanName() -> String {
@@ -835,6 +888,9 @@ class TwinCaptureController: NSObject, ObservableObject, ARSessionDelegate, CLLo
     private var lastLocation: CLLocation?
     private var activeScanDir: URL?
     private var continuingScanID: UUID?
+    private var baseOBJText: String? = nil
+    private var baseVertexCount: Int = 0
+    private var baseFaceCount: Int = 0
     
     override init() {
         super.init()
@@ -859,6 +915,9 @@ class TwinCaptureController: NSObject, ObservableObject, ARSessionDelegate, CLLo
             return
         }
         continuingScanID = nil
+        baseOBJText = nil
+        baseVertexCount = 0
+        baseFaceCount = 0
         activeScanName = Self.sanitizeName(name ?? suggestedNextScanName(), fallback: suggestedNextScanName())
         activeProjectName = Self.sanitizeName(projectName ?? activeProjectName, fallback: "Default Project")
         activeScanDir = makeScanDirectory(for: activeScanName, projectName: activeProjectName)
@@ -898,6 +957,20 @@ class TwinCaptureController: NSObject, ObservableObject, ARSessionDelegate, CLLo
         currentMeasurements = scan.measurements
         currentPhotos = scan.photos
         pendingMeasureStart = nil
+        
+        // Preserve previously captured mesh geometry so new ARMeshAnchors append instead of overwriting
+        if let objURL = scan.objURL,
+           let existingOBJ = try? String(contentsOf: objURL, encoding: .utf8) {
+            baseOBJText = existingOBJ
+            baseVertexCount = scan.vertexCount
+            baseFaceCount = scan.faceCount
+            liveVertexCount = scan.vertexCount
+        } else {
+            baseOBJText = nil
+            baseVertexCount = 0
+            baseFaceCount = 0
+            liveVertexCount = 0
+        }
         
         let config = ARWorldTrackingConfiguration()
         if ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification) {
@@ -1057,6 +1130,9 @@ class TwinCaptureController: NSObject, ObservableObject, ARSessionDelegate, CLLo
                     self.savedScans.insert(saved, at: 0)
                 }
                 self.continuingScanID = nil
+                self.baseOBJText = nil
+                self.baseVertexCount = 0
+                self.baseFaceCount = 0
                 self.statusMessage = "Saved \(saved.name) (\(vCount) verts, \(saved.pins.count) pins)"
             }
         }
@@ -1064,9 +1140,10 @@ class TwinCaptureController: NSObject, ObservableObject, ARSessionDelegate, CLLo
     
     func session(_ session: ARSession, didUpdate anchors: [ARAnchor]) {
         guard isScanning, let frame = session.currentFrame else { return }
-        let verts = frame.anchors.compactMap { $0 as? ARMeshAnchor }.reduce(0) { $0 + $1.geometry.vertices.count }
+        let newVerts = frame.anchors.compactMap { $0 as? ARMeshAnchor }.reduce(0) { $0 + $1.geometry.vertices.count }
+        let combined = self.baseVertexCount + newVerts
         DispatchQueue.main.async {
-            self.liveVertexCount = verts
+            self.liveVertexCount = combined
         }
     }
     
@@ -1091,10 +1168,16 @@ class TwinCaptureController: NSObject, ObservableObject, ARSessionDelegate, CLLo
             let directManifest = entry.appendingPathComponent("manifest.json")
             if fm.fileExists(atPath: directManifest.path) {
                 candidateDirs.append(entry) // legacy Twins/<Scan>
-            } else if let nested = try? fm.contentsOfDirectory(at: entry, includingPropertiesForKeys: nil) {
-                for sub in nested where sub.hasDirectoryPath {
-                    if fm.fileExists(atPath: sub.appendingPathComponent("manifest.json").path) {
-                        candidateDirs.append(sub) // Twins/<Project>/<Scan>
+            } else {
+                let projName = entry.lastPathComponent
+                if !self.customProjects.contains(projName) {
+                    self.customProjects.append(projName)
+                }
+                if let nested = try? fm.contentsOfDirectory(at: entry, includingPropertiesForKeys: nil) {
+                    for sub in nested where sub.hasDirectoryPath {
+                        if fm.fileExists(atPath: sub.appendingPathComponent("manifest.json").path) {
+                            candidateDirs.append(sub) // Twins/<Project>/<Scan>
+                        }
                     }
                 }
             }
@@ -1211,14 +1294,42 @@ class TwinCaptureController: NSObject, ObservableObject, ARSessionDelegate, CLLo
     }
     
     private func exportCurrentMeshOBJ(to dir: URL, baseName: String) -> (URL?, Int, Int) {
-        guard let frame = arView.session.currentFrame else { return (nil, 0, 0) }
+        let outURL = dir.appendingPathComponent("\(baseName).obj")
+        guard let frame = arView.session.currentFrame else {
+            if let existing = baseOBJText {
+                try? existing.write(to: outURL, atomically: true, encoding: .utf8)
+                return (outURL, baseVertexCount, baseFaceCount)
+            }
+            return (nil, 0, 0)
+        }
         let meshAnchors = frame.anchors.compactMap { $0 as? ARMeshAnchor }
-        guard !meshAnchors.isEmpty else { return (nil, 0, 0) }
         
-        var obj = "# LiDARtoCAD LiDAR Mesh (Meters, Y-Up)\no \(baseName)\n"
-        var vOffset = 1
-        var totalVerts = 0
-        var totalFaces = 0
+        // Start from the existing .OBJ mesh when continuing a scan so old points are retained
+        var obj: String
+        var vOffset: Int
+        var totalVerts: Int
+        var totalFaces: Int
+        
+        if let existing = baseOBJText, !existing.isEmpty {
+            obj = existing.hasSuffix("\n") ? existing : existing + "\n"
+            obj += "# --- Continued Scan Appended ---\n"
+            vOffset = baseVertexCount + 1
+            totalVerts = baseVertexCount
+            totalFaces = baseFaceCount
+        } else {
+            obj = "# LiDARtoCAD LiDAR Mesh (Meters, Y-Up)\no \(baseName)\n"
+            vOffset = 1
+            totalVerts = 0
+            totalFaces = 0
+        }
+        
+        guard !meshAnchors.isEmpty else {
+            if baseOBJText != nil {
+                try? obj.write(to: outURL, atomically: true, encoding: .utf8)
+                return (outURL, totalVerts, totalFaces)
+            }
+            return (nil, 0, 0)
+        }
         
         for anchor in meshAnchors {
             let geom = anchor.geometry
@@ -1254,7 +1365,6 @@ class TwinCaptureController: NSObject, ObservableObject, ARSessionDelegate, CLLo
             totalVerts += vertices.count
         }
         
-        let outURL = dir.appendingPathComponent("\(baseName).obj")
         try? obj.write(to: outURL, atomically: true, encoding: .utf8)
         return (outURL, totalVerts, totalFaces)
     }
